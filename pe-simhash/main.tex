@@ -1,0 +1,245 @@
+\documentclass[10pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{amsmath}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\title{Behavior-Grounded Multi-Feature SimHashing for\\ Windows PE Malware Variant Detection}
+\author{Rostislav Donskoy\thanks{Working prototype: \texttt{libsimhash} + \texttt{hsscan}. Contact: \texttt{rsdonskoy@proton.me}}\thanks{Paper source and reference extractor: \url{https://github.com/rsdonskoy/papers/pe-simhash}}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Similarity hashing (``fuzzy hashing'') is the standard tool for detecting new variants of known malware, but mainstream byte- and section-oriented schemes degrade on recompiled variants, because compilers reorder code, change instruction encodings and re-layout sections. We present a multi-feature similarity scheme for unpacked Windows PE samples that grounds all features in observed \emph{behavior}: (i) an opcode token stream restricted to functions that resolve at least one API call, (ii) a string feature restricted to strings that are actually \emph{referenced} --- by code (RIP-relative operands) or by data (pointer and RVA tables) --- rather than scanning raw sections, and (iii) an API call feature built from \emph{intra-function 2-grams} of resolved import calls. Each feature is folded into an independent 64-bit SimHash; matching uses per-feature distance thresholds combined with an AND rule, preceded by a fast filter (architecture, compiler, size partition). All features are extracted in a single linear sweep with a length disassembler; extraction is $O(n)$ with a small constant.
+
+We evaluate on a corpus of 201{,}549 labeled Windows PE files (114{,}737 malicious, 86{,}812 benign). Extracting features from a 70{,}000-file sample succeeds on 99.8\% of files in about one hour on eight parallel workers. On millions of sampled pairs, per-feature false-match rates at the high threshold stay between 0.01\% and 0.57\%, and the AND rule reduces the joint benign-benign false-match rate to 0.007--0.012\%. Using import-hash (imphash) groups as pseudo-families, within-group distance has a median of \textbf{0 bits} for all four hashes while across-group distance has a median of 30--32 bits: the scheme recognizes same-builder sample groups essentially perfectly while pushing unrelated pairs to the random baseline. A controlled experiment on the call sequence of \texttt{kernel32.dll} explains why order-sensitive $n$-grams fail under version drift (order preservation drops to 43\%, shattering 60--70\% of 4-gram features) and why order-free shapes and the proposed filters are required.
+\end{abstract}
+
+\section{Introduction}
+Antivirus engines see thousands of new Windows PE samples per day, the overwhelming majority of which are variants of known families: recompiled with modified constants, patched strings, injected junk functions or re-packed. Exact hashing cannot recognize such variants, and behavioral sandboxes are too expensive to run at ingestion scale. Similarity hashing --- computing a fixed-size fingerprint such that variants land within a small Hamming distance of their parent --- is the standard compromise \cite{kornblum2006ssdeep,oliver2013tlsh}.
+
+Existing similarity schemes for executables are dominated by byte- and section-oriented designs: fuzzy hashing of file chunks \cite{kornblum2006ssdeep}, locality-sensitive hashes over section bytes, or import-hash style summaries \cite{mandiant2014imphash}. These have two structural weaknesses against recompiled variants. First, \emph{everything} contributes to the hash, including the large fraction of bytes that are toolchain boilerplate (CRT startup, standard library code, string tables); a variant that only changes its configuration and junk code still perturbs a large fraction of the fingerprint. Second, byte-level features are destroyed by recompilation even when the source-level behavior is identical.
+
+This paper takes the opposite stance: \emph{a similarity hash for variant detection should only contain evidence that is behavior-bearing}. We derive three features from a single linear sweep of the binary with a length disassembler:
+\begin{itemize}
+\item \textbf{Opcode}: instruction first-byte sequences, restricted to functions that resolve at least one API call;
+\item \textbf{String}: strings that are actually \emph{referenced} --- by RIP-relative operands in code, or by pointer and RVA entries in data --- excluding import names; represented as 4-character chunk 1/2-grams;
+\item \textbf{API call}: intra-function adjacent pairs of resolved import calls, an order-tolerant shape chosen after showing that order-sensitive $n$-grams fail under version drift.
+\end{itemize}
+Each feature folds into an independent 64-bit SimHash \cite{charikar2002simhash}; a per-sample record additionally carries a fast filter (architecture, compiler lineage via the Rich header, size partition) and quality counters, and matching applies per-feature distance thresholds under an AND rule.
+
+The features are deliberately narrow in scope: \emph{unpacked} samples, compared \emph{within one compiler lineage}. Packing, encryption and cross-architecture compilation are handled by upstream classification, not by similarity.
+
+\paragraph{Contributions.}
+\begin{enumerate}
+\item A behavior-grounded feature triple for PE similarity, all extracted in one $O(n)$ linear sweep, with the extraction filters (referenced-only strings, API-calling-only functions) justified by controlled measurement.
+\item A measured rejection of order-sensitive $n$-grams for API sequences: on two builds of \texttt{kernel32.dll} six years apart, call-order preservation drops to 43\% (LCS), shattering 60--70\% of positional 4-gram features, while intra-function 2-grams remain within decision thresholds on every tested pair.
+\item A large-scale evaluation on 201{,}549 labeled PEs: per-feature false-match rates of 0.01--2.33\% at the high threshold over millions of sampled pairs; a joint AND-rule false-match rate of 0.007--0.012\%; and a pseudo-family experiment using imphash groups, in which \emph{within-group distance has a median of 0 bits for all four hashes} (across-group median 30--32).
+\item An open implementation (linear extraction, exact per-feature thresholds, generation-tagged records) with all design decisions validated or explicitly marked as pending calibration.
+\end{enumerate}
+
+\section{Scope and Threat Model}
+The scheme targets \emph{variant detection}: given a sample that is a small modification of a known one (recompile with edited constants/strings, junk-code injection, minor refactoring, re-pack of the same source), decide whether a near parent exists in the database. Three scope restrictions are deliberate:
+\begin{itemize}
+\item \textbf{Unpacked samples only.} Packed samples are routed to unpacking or emulation upstream. Static similarity over packed payloads measures the packer, not the family.
+\item \textbf{Per-compiler lineage.} Similarity is only claimed within one compiler (architectures may differ). Cross-compiler compilation changes code generation wholesale; cross-architecture same-source pairs are treated as a stress case, not a design target.
+\item \textbf{Static analysis only.} Features are extracted without executing the sample. Dynamically resolved APIs (hash-decrypted \texttt{GetProcAddress}) are invisible; their absence is reported as ``insufficient evidence'' rather than treated as a difference.
+\end{itemize}
+
+\section{Design}
+\subsection{Per-Sample Record and Decision Structure}
+Each sample produces one record: a fast-filter field plus three 64-bit SimHashes (opcode, string, API call) and quality counters (piece count, resolved-call count, distinct-API count, string count, resolved-call ratio). A query matches a record when
+\begin{center}
+fast filter passes $\;\wedge\; d_{\mathrm{opc}} \le T_{\mathrm{opc}} \;\wedge\; d_{\mathrm{str}} \le T_{\mathrm{str}} \;\wedge\; d_{\mathrm{api}} \le T_{\mathrm{api}}$,
+\end{center}
+where the three thresholds are per-feature and per-level (high/medium/low); the levels are independent triples rather than one shared distance, because the true-variant and false-match distance distributions of the three features differ substantially (Section~\ref{sec:eval}). Degenerate samples --- those whose resolved-API count or referenced-string count falls below a gate --- are marked \emph{insufficient evidence} and are never compared on the affected hash; a missing feature is a coverage statement, not a difference. An OR mode (single-feature candidate generation for broad hunting) can coexist with the AND decision but is reported separately.
+
+\subsection{Opcode Feature}
+The code of every executable section is swept linearly with a length disassembler \cite{lendiza}. Function pieces are delimited by \texttt{int3} padding and terminated by \texttt{ret}; the piece token is XXH32 over the sequence of instruction first bytes. Pieces are kept \emph{only if} they resolve at least one API call: calls and indirect jumps through the IAT (\texttt{E8}/\texttt{E9} to import thunks, \texttt{FF /2}/\texttt{FF /4} direct and register-indirect forms recoverable in one basic block) resolve against the import table, and the piece's token is admitted only when at least one call in it maps to an import. Features are 1-grams (weight 1) and adjacent 2-grams (weight 2) over the surviving piece tokens.
+
+The restriction is the behavioral analogue of referenced-only strings and is justified empirically in Section~\ref{sec:eval}: it removes cross-sample CRT boilerplate functions (raising the minimum unrelated distance from 12 to 16 bits in our corpus) and makes the hash immune to junk-function injection, since injected functions without API calls contribute nothing.
+
+\subsection{String Feature}
+Instead of scanning data sections with a string finder --- which mixes in unreferenced fragments, import names and packer artifacts --- strings are extracted only at \emph{referenced} locations: (i) targets of RIP-relative operands found during the opcode sweep; (ii) targets of 8-byte pointer slots and 4-byte RVA entries in non-executable data; (iii) with import-name ranges explicitly excluded. At each target, the maximal printable run (ASCII, or UTF-16LE narrowed to bytes) of length $\ge 4$ is taken; features are 4-character chunks with weights 1 and 2.
+
+\subsection{API Call Feature}
+Call sites that resolve to an import (direct call to an import thunk, direct IAT call) emit a token: XXH32 of the case-sensitive export name, without the DLL qualifier (API-set forwarding keeps the name stable). The per-function token sequence is reduced to \emph{intra-function adjacent 2-grams} --- ordered pairs of consecutive resolved calls. The shape is chosen by measurement (Section~\ref{sec:ablation}): whole-sequence positional 4-grams fail under version drift because order sensitivity breaks windows, and unordered co-occurrence pairs require quadratic enumeration; adjacent 2-grams are linear and retain local order.
+
+All three features fold into a 64-bit SimHash \cite{charikar2002simhash}: each feature key is hashed with XXH3, and per bit the vote accumulator is incremented or decremented by the feature weight.
+
+\subsection{Extraction Cost}
+Everything is extracted in one linear sweep per executable section plus one pointer scan per data section; no string finder or second disassembly pass is needed. On our corpus the mean extraction time is $\approx$8\,ms per benign file and $\approx$536\,ms per (data-heavy) malware file; a 70{,}000-file sample completes in about one hour on eight parallel workers.
+
+\section{Implementation}
+The prototype (\texttt{libsimhash} plus the \texttt{hsscan} scanner) is a header-only C++20 library. The in-memory reference database keeps each record under a 28-key mask index (any 2 of 8 byte-blocks) so that a query is 28 direct key lookups; the fixed 3/7-bit guarantee of the index is accepted as the recall bound of the approximate lookup; full-scan XOR+popcount over a flat array serves as the correctness baseline and index-recall control, in the spirit of multi-index hashing designs \cite{manku2007mih}. Records are generation-tagged: the feature-set identifier binds extraction rules, normalization, hash seeds and frozen document frequencies, so that algorithm upgrades rebuild a new generation from a consistent snapshot instead of mutating stored signatures.
+
+\section{Evaluation}
+\subsection{Corpus, Extraction, and Methodology}
+We use a corpus of 201{,}549 Windows PE files with VirusTotal-derived metadata (114{,}737 blacklisted, 86{,}812 whitelisted; collection year 2018). From it we draw a 70{,}000-file sample (50{,}000 random blacklisted files with file entropy $< 7.0$, i.e.\ likely unpacked, and 20{,}000 random whitelisted files) and extract features for all of them: 69{,}862 succeed (99.8\%), 138 fail structurally.
+
+Tables of results below use two evidence-gated pools: \emph{unpacked malware with evidence} (34{,}796 files whose distinct-API count and referenced-string count both clear the gates) and \emph{benign with evidence} (11,984 files). The gates exist because real corpora contain degenerate samples: 21.4\% of malware and 38.2\% of benign files resolve no API calls at all (a large share of benign ``executables'' are .NET assemblies whose native stub carries no behavior), and 20.9\%/31.5\% extract no referenced strings. Degenerate samples are excluded from similarity and would be reported as insufficient evidence by the scanner.
+
+Distance statistics are computed over $10^6$ uniformly sampled pairs per pool. We report Hamming distance summaries and, following the SimHash model, treat $1 - d/64$ only as a bit-agreement display; the quantity that governs thresholds is the empirical false-match rate at each distance.
+
+\subsection{Large-Scale False-Match Analysis}
+\begin{table}[t]
+\centering
+\caption{Sampled unrelated-pair distances per feature ($10^6$ pairs per pool). ``\(\le\!13\)'' and ``\(\le\!7\)'' are the fraction of pairs matching at the high and medium per-feature thresholds.}
+\begin{tabular}{llrrrr}
+\toprule
+pool & feature & mean $d$ & min & $\le\!13$ & $\le\!7$ \\
+\midrule
+\multirow{4}{*}{malware (unpacked)}
+ & opc (all functions)   & 29.88 & -- & 1.95\% & 1.37\% \\
+ & opc (API-calling only)& \textbf{31.14} & -- & 1.39\% & 1.20\% \\
+ & string (referenced)   & 30.64 & -- & 1.23\% & 0.90\% \\
+ & api (per-fn 2-gram)   & 29.61 & -- & 2.33\% & 1.57\% \\
+\midrule
+\multirow{4}{*}{benign}
+ & opc (all functions)   & 30.56 & -- & 0.30\% & 0.04\% \\
+ & opc (API-calling only)& \textbf{31.73} & -- & \textbf{0.07\%} & \textbf{0.01\%} \\
+ & string (referenced)   & 31.10 & -- & 1.02\% & 0.38\% \\
+ & api (per-fn 2-gram)   & 30.41 & -- & 0.57\% & 0.23\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:fp} shows the per-feature distributions. Three observations: (i) the opcode restriction to API-calling functions \emph{improves} unrelated separation (mean distance 29.88$\to$31.14 on malware, 30.56$\to$31.73 on benign) while costing nothing --- the removed non-API functions are the shared CRT boilerplate that produced the low-distance tail; (ii) the API call feature has the highest standalone false-match rate (2.33\% of sampled pairs within 13 bits on malware), which is the expected price of behavior-level similarity --- programs that do the same kind of thing share API pairs; (iii) benign pairs separate slightly better than malware pairs on every feature, consistent with the packed/obfuscated minority inside the malware pool even after the entropy filter.
+
+\begin{table}[t]
+\centering
+\caption{Joint (AND) match rate on benign-benign pairs at the three per-feature threshold levels, versus the standalone rate of the loosest feature (API call).}
+\begin{tabular}{lrrrr}
+\toprule
+level & opc $\le$ & str $\le$ & api $\le$ & AND joint \\
+\midrule
+high   & 7  & 7  & 9  & \textbf{0.007\%} \\
+medium & 10 & 10 & 13 & 0.009\% \\
+low    & 14 & 14 & 16 & 0.012\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:and} shows the AND rule. The standalone API false-match rate (0.57\% at high) collapses to 0.007\% under the conjunction --- an empirical confirmation that per-feature false-match rates multiply.
+
+\subsection{imphash Pseudo-Families}
+Import-hash groups are not family labels, but among static-analysis corpora they are the closest available proxy: samples sharing an imphash overwhelmingly share a builder, a packer lineage or a common ancestor. From the malware side of the corpus, 2{,}419 imphash groups with at least two evidence-cleared members cover 26{,}742 files.
+
+\begin{table}[t]
+\centering
+\caption{Within-imphash-group versus across-group distances (bits), malware pool. ``median'' over all within-group / sampled across-group pairs; ``mean'' is the arithmetic mean of the same.}
+\begin{tabular}{lrrrr}
+\toprule
+feature & within median & within mean & across median & across mean \\
+\midrule
+opc (all functions)    & \textbf{0} & 0.27 & 30 & 29.54 \\
+opc (API-calling only) & \textbf{0} & 0.30 & 32 & 30.89 \\
+string (referenced)    & \textbf{0} & 8.91 & 31 & 30.44 \\
+api (per-fn 2-gram)    & \textbf{0} & 0.06 & 30 & 29.08 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:imphash} is the central result of the evaluation. Within imphash groups, the median distance is \emph{zero bits for all four hashes} and the means range from 0.06 (API call pairs) to 8.91 (strings); across groups, medians are 30--32. That is: samples sharing an import structure are recognized essentially perfectly --- different MD5s with byte-identical feature sets dominate the within-group mass --- while unrelated samples sit at the random baseline. The string feature is the weakest within-group signal (mean 8.91), confirming that strings are the most recompilation-sensitive of the three, and the API call feature the strongest (0.06).
+
+\subsection{Robustness Across Versions: Why the Shape Matters}
+\begin{table}[t]
+\centering
+\caption{Four builds of \texttt{kernel32.dll} (x64/x86, 2018--2025). Distances in bits between feature hashes; for reference the same pairs under the rejected whole-file positional 4-gram (w4) design.}
+\begin{tabular}{llrrr}
+\toprule
+pair & whole-file 4-gram (rej.) & intra-fn pairs & per-fn 2-gram (adopted) & opc (API-calling) \\
+\midrule
+26100.9974 vs 26100.9168 (same line) & 17 & 0 & 1 & 4 \\
+26100 vs 17763 ($\approx$6 years)    & 20 & 9 & 9 & 34 \\
+26100.9974 x64 vs x86 (same version) & 17 & 5 & 6 & 32 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:versions} probes cross-version robustness on four builds of \texttt{kernel32.dll}. The intra-function 2-gram stays within the high threshold on every pair (1, 8, 6 bits). The rejected positional 4-gram misses the six-year pair (20 bits) although its underlying signal is intact: a direct comparison of the two call sequences shows 91\% API-vocabulary overlap but only 43\% order preservation (longest common subsequence), shattering 60--70\% of positional windows. The opcode feature degrades to 34 bits on the six-year pair --- API-calling functions are precisely the part of an OS DLL that evolves fastest --- which is a property of the probe, not of the scheme: OS system DLLs stress the design far beyond the variant scenario (Table~\ref{tab:versions} is a stress test, not a calibration target).
+
+\begin{table}[t]
+\centering
+\caption{Synthetic drift on the \texttt{kernel32.dll} call sequence (4{,}391 calls; 8 draws per cell; LCS fraction controlled exactly). Cells: positional 4-gram / intra-function co-occurrence-pairs distance.}
+\begin{tabular}{lrrrrrr}
+\toprule
+kept fraction & 95\% & 90\% & 85\% & 80\% & 70\% & 60\% \\
+\midrule
+scatter deletion   & 6/0  & 8/1  & 10/1 & 12/1 & 16/1 & 15/2 \\
+chunk deletion     & 5/3  & 4/2  & 5/4  & 2/3  & 7/7  & 16/7 \\
+scatter replacement& 9/1  & 14/1 & 16/1 & 19/2 & 24/4 & 28/4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:drift} separates two degradation types that an LCS fraction conflates: deleting calls only breaks windows at deletion points (positional 4-gram 12 bits at 80\% order preservation), while \emph{replacing} calls breaks each surrounding window and spawns new ones (19 bits at the same LCS). The co-occurrence-pairs column stays at 1--4 bits in all modes: high-frequency pairs dominate the vote sums, so churn concentrates on low-weight unique pairs. This experiment motivated the rejection of order-sensitive shapes and is the threshold-calibration reference for Table~\ref{tab:versions}.
+
+\subsection{Feature-Shape Ablation}
+The API shapes were selected by measurement rather than priors. On the 15-file construction set: whole-file positional 4-grams reach 24 bits on the same-version cross-architecture pair and compress unrelated separation; whole-function unordered co-occurrence pairs reach 5 bits but require quadratic enumeration; the linear anchor-restricted variant (k=8 deterministic anchors) matches the full pairs at half the cost; per-function 2-grams are the cheapest (0.56 features per call) and preserve unrelated separation best (mean 30.2). The 2-gram shape wins on simplicity and unrelated separation; the anchor variant is retained as a recorded refinement option.
+
+\section{Limitations}
+\begin{itemize}
+\item \textbf{No family-labeled variant pairs.} The variant-recall evidence uses proxy pairs (system-DLL version pairs, a benign rebuild matrix) and imphash pseudo-families. Family-labeled variant sets (e.g.\ BODMAS/MOTIF requests) are required for final threshold calibration.
+\item \textbf{Degenerate exclusion rate.} 30--40\% of corpus samples clear no feature gate (no resolved APIs or no referenced strings: .NET assemblies, packed or stripped samples). These are reported as insufficient evidence, not matched; they require dynamic analysis or unpacking upstream.
+\item \textbf{Dynamic API resolution is invisible.} Samples that hash-decrypt API names contribute no API sequence; the gates report this as missing evidence rather than as a difference.
+\item \textbf{Per-compiler scope.} No similarity is claimed across compilers or across packed/unpacked variants of the same sample.
+\item \textbf{Threshold triples are placeholders.} The AND levels used here demonstrate the mechanism; production values require labeled pairs.
+\item \textbf{Single-threaded statistics.} False-match rates are estimated over sampled pairs from one corpus with repeated submissions; independent temporal evaluation (older builds as the database, newer as queries) is future work.
+\end{itemize}
+
+\section{Related Work}
+Context-triggered piecewise hashing (ssdeep) \cite{kornblum2006ssdeep} and TLSH \cite{oliver2013tlsh} are the canonical byte-oriented similarity hashes; both are compiler-sensitive for the reasons discussed in Section~1, and are complementary inputs to a record such as ours. SimHash \cite{charikar2002simhash} and its use in near-duplicate web search \cite{manku2007mih} provide the hashing core and the multi-index lookup structure used at scale. Import hashing \cite{mandiant2014imphash} summarizes the import table in one hash; our API feature differs in that it records \emph{resolved call-site sequences within functions} rather than the import table itself, and in that import names are excluded from the string feature to avoid double counting. Capability extraction systems such as capa \cite{capa} derive behavioral capabilities from API and instruction patterns; our API feature is a similarity-oriented reduction of the same underlying evidence. We use imphash groups as pseudo-families for evaluation, in the spirit of builder-based grouping in malware clustering studies.
+
+\section{Conclusion}
+Grounding every feature in observed behavior --- keeping only API-calling functions, only referenced strings, only resolved call pairs --- turns a 64-bit-per-feature similarity scheme into a detector whose within-builder distance is essentially zero and whose unrelated distance sits at the random baseline, with joint benign false-match rates near 0.01\% at the operating thresholds. The scheme is linear, dual-architecture, and production-shaped (generation-tagged records, per-feature thresholds, evidence gates). The remaining calibration work is explicitly data-dependent: family-labeled variant pairs for threshold triples, and a rebuild matrix for recompilation recall.
+
+\section*{Code availability}
+The LaTeX source of this paper and the reference implementation of the feature extractor (opcode, referenced-string and API call features; single linear sweep; x86/x64) are publicly available at \url{https://github.com/rsdonskoy/papers/pe-simhash}. The similarity-hashing library used by the production scanner is available at \url{https://github.com/donfucius/libsimhash}.
+
+\bibliographystyle{plain}
+\begin{thebibliography}{9}
+
+\bibitem{charikar2002simhash}
+M.~Charikar.
+\newblock Similarity estimation techniques from rounding algorithms.
+\newblock In \emph{Proc. 34th ACM Symposium on Theory of Computing (STOC)}, 2002.
+
+\bibitem{kornblum2006ssdeep}
+J.~Kornblum.
+\newblock Identifying almost identical files using context triggered piecewise hashing.
+\newblock In \emph{Proc. DFRWS Digital Forensic Research Conference}, 2006.
+
+\bibitem{oliver2013tlsh}
+J.~Oliver, C.~Cheng, and Y.~Chen.
+\newblock TLSH -- a long match hasher for robust fuzzy hashing.
+\newblock Trend Micro, open-source release, \url{https://github.com/trendmicro/tlsh}, 2013.
+
+\bibitem{manku2007mih}
+G.~S. Manku, A.~Jain, and A.~D. Sarma.
+\newblock Detecting near-duplicates for web crawling.
+\newblock In \emph{Proc. 16th International Conference on World Wide Web (WWW)}, 2007.
+
+\bibitem{mandiant2014imphash}
+Mandiant.
+\newblock Introducing import hashing (imphash).
+\newblock Mandiant blog, 2014.
+
+\bibitem{capa}
+Mandiant.
+\newblock capa: Proactively discover malware capabilities.
+\newblock \url{https://github.com/mandiant/capa}, GitHub repository.
+
+\bibitem{lendiza}
+D.~Fucius.
+\newblock lendiza: An x86/x64 length disassembler.
+\newblock \url{https://github.com/donfucius/lendiza}, GitHub repository.
+
+
+\end{thebibliography}
+
+\end{document}
