@@ -7,9 +7,9 @@ Preprint by Rostislav Donskoy (rsdonskoy@proton.me) — [Zenodo DOI](#) pending.
 | file | description |
 |---|---|
 | `main.tex` | LaTeX source of the paper |
-| `main.pdf` | Compiled paper (7 pages) |
+| `main.pdf` | Compiled paper (9 pages) |
 | `LICENSE` | Apache License 2.0 |
-| `extract.cpp` | Reference feature extractor (single-pass, x86/x64, all three features) |
+| `extract.cpp` | Reference feature extractor (linear-time, x86/x64, all three features) |
 
 The preprint is also deposited on Zenodo (DOI pending; the deposit carries the same PDF under its full title). The similarity-hashing library used by the production scanner lives separately: [donfucius/libsimhash](https://github.com/donfucius/libsimhash).
 
@@ -24,11 +24,11 @@ pdflatex main.tex   # run twice for cross references
 
 ## Abstract
 
-Similarity hashing ("fuzzy hashing") is the standard tool for detecting new variants of known malware, but mainstream byte- and section-oriented schemes degrade on recompiled variants, because compilers reorder code, change instruction encodings and re-layout sections. We present a multi-feature similarity scheme for unpacked Windows PE samples that grounds all features in observed behavior: an opcode token stream restricted to functions that resolve at least one API call, a string feature restricted to strings that are actually referenced by code or data, and an API call feature built from intra-function 2-grams of resolved import calls. Each feature folds into an independent 64-bit SimHash; matching uses per-feature distance thresholds under an AND rule. On a corpus of 201,549 labeled Windows PE files, per-feature false-match rates at the high threshold stay between 0.01% and 0.57% over millions of sampled pairs, and the AND rule reduces the joint benign-benign false-match rate to 0.007-0.012%. Using import-hash groups as pseudo-families, within-group distance has a median of 0 bits for all four hashes while across-group distance has a median of 30-32 bits.
+Similarity hashing ("fuzzy hashing") is the standard tool for detecting new variants of known malware, but mainstream byte- and section-oriented schemes degrade on recompiled variants, because compilers reorder code, change instruction encodings and re-layout sections. We present a multi-feature similarity scheme for unpacked Windows PE samples that grounds all features in observed behavior: an opcode token stream restricted to functions that resolve at least one API call, a string feature restricted to strings that are actually referenced by code or data, plus structurally decoded text resources, and an API call feature built from intra-function 2-grams of resolved import calls. Each feature folds into an independent 64-bit SimHash; matching uses per-feature distance thresholds under an AND rule. On a corpus of 201,549 labeled Windows PE files, per-feature false-match rates at the high threshold stay between 0.07% and 2.07% over millions of sampled pairs, and the AND rule reduces the joint benign-benign false-match rate to 0.007-0.013%. Using import-hash groups as pseudo-families, within-group distance has a median of 0 bits for all four hashes while across-group distance has a median of 30-32 bits.
 
 ## Reference extractor
 
-The evaluation is backed by a single-pass, linear-time feature extractor (x86/x64) implementing the three features. See [`extract.cpp`](extract.cpp) in this repository:
+The evaluation is backed by a linear-time feature extractor (x86/x64) implementing the three features. See [`extract.cpp`](extract.cpp) in this repository:
 
 ```sh
 g++ -std=c++20 -O2 -mpopcnt -DXXH_INLINE_ALL \
