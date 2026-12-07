@@ -1,6 +1,8 @@
 # Behavior-Grounded Multi-Feature SimHashing for Windows PE Malware Variant Detection
 
-Preprint by Rostislav Donskoy (rsdonskoy@proton.me) — [Zenodo DOI](#) pending.
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24770607.svg)](https://doi.org/10.5281/zenodo.24770607)
+
+Preprint by Rostislav Donskoy (rsdonskoy@proton.me) — deposited on Zenodo, [DOI 10.5281/zenodo.24770607](https://doi.org/10.5281/zenodo.24770607) (always resolves to the latest version).
 
 ## Contents
 
@@ -11,7 +13,7 @@ Preprint by Rostislav Donskoy (rsdonskoy@proton.me) — [Zenodo DOI](#) pending.
 | `LICENSE` | Apache License 2.0 |
 | `extract.cpp` | Reference feature extractor (linear-time, x86/x64, all three features) |
 
-The preprint is also deposited on Zenodo (DOI pending; the deposit carries the same PDF under its full title). The similarity-hashing library used by the production scanner lives separately: [donfucius/libsimhash](https://github.com/donfucius/libsimhash).
+The preprint is also deposited on Zenodo (the deposit carries the same PDF under its full title); the badge above tracks the latest version. The similarity-hashing library used by the production scanner lives separately: [donfucius/libsimhash](https://github.com/donfucius/libsimhash).
 
 ## Building the paper
 
