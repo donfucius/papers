@@ -37,7 +37,7 @@ The features are deliberately narrow in scope: \emph{unpacked} samples, compared
 \paragraph{Contributions.}
 \begin{enumerate}
 \item A behavior-grounded feature triple for PE similarity, all extracted in one $O(n)$ linear sweep, with the extraction filters (referenced-only strings, API-calling-only functions) justified by controlled measurement.
-\item A measured rejection of order-sensitive $n$-grams for API sequences: on two builds of \texttt{kernel32.dll} six years apart, call-order preservation drops to 43\% (LCS), shattering 60--70\% of positional 4-gram features, while intra-function 2-grams remain within decision thresholds on every tested pair.
+\item A measured rejection of order-sensitive $n$-grams for API sequences: on two builds of \texttt{kernel32.dll} six years apart, call-order preservation drops to 43\% (LCS), shattering 60--70\% of positional 4-gram features, while intra-function 2-grams stay within the decision thresholds on every pair that recompiles the same module (the 26100 x64 build is an ApiSet forwarding shell and is excluded).
 \item A large-scale evaluation on 201{,}549 labeled PEs: per-feature false-match rates of 0.04--2.03\% at the high threshold over millions of sampled pairs; a joint AND-rule false-match rate of 0.005--0.011\%; and a pseudo-family experiment using imphash groups, in which \emph{within-group distance has a median of 0 bits for all four hashes} (across-group median 30--32).
 \item An open implementation (linear extraction, exact per-feature thresholds, generation-tagged records) with all design decisions validated or explicitly marked as pending calibration.
 \end{enumerate}
@@ -176,16 +176,17 @@ Table~\ref{tab:imphash} is the central result of the evaluation. Within imphash 
 \toprule
 pair & ssdeep score & TLSH distance & per-fn 2-gram \\
 \midrule
-26100.9974 vs 26100.9168 (same line, x64) & 0 & 11 & 1 \\
-26100 vs 17763 ($\approx$6 years, x64)    & 0 & 66 & 9 \\
-26100.9974 x64 vs x86 (same version)      & 0 & 209 & 10 \\
-26100 vs Win7 SP1 6.1.7601 (15 yr, both x86/x64)$^{\dagger}$ & 0 & 189 & 13$^{\dagger}$ \\
-\texttt{kernel32.dll} vs \texttt{user32.dll} (unrelated) & 0 & 203 & $\approx$30 \\
+26100.9974 vs 26100.9168 (same line, x64) & 0 & 11 & 0 \\
+26100 vs 17763 ($\approx$6 years, x86)    & 0 & 66 & 2 \\
+26100 vs 17763 ($\approx$6 years, x64)    & 0 & -- & 32$^{\ddagger}$ \\
+17763 x64 vs x86 (same version)           & 0 & 209 & 9 \\
+26100 vs Win7 SP1 6.1.7601 (15 yr, x86)$^{\dagger}$ & 0 & 189 & 13$^{\dagger}$ \\
+\texttt{kernel32.dll} vs \texttt{user32.dll} (unrelated) & 0 & 203 & 24 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-Table~\ref{tab:baselines} compares the version gradient against the two canonical byte-oriented similarity tools. ssdeep scores 0 on \emph{every} pair, including the true near-version pair --- the tool was sanity-checked on a one-character-edit pair (score 16), so the zero is a genuine result: chunking cannot survive recompilation, which changes block boundaries and chunk contents wholesale. TLSH grades the byte-similar pairs correctly (11 same-line, 66 six-year) but collapses on the cross-architecture same-version pair (209, i.e.\ \emph{above} its unrelated level of 203): architecture change destroys byte features. The behavior-grounded features grade every true pair within the high threshold while unrelated pairs remain at the random baseline. This is the expected division of labor --- byte-oriented schemes excel at near-identical files; behavior-grounded features are required once recompilation or architecture enters the picture --- and is why the two feature families are complementary rather than competing. ($^{\dagger}$distance from the co-occurrence-pairs variant; the Win7 build is x86.)
+Table~\ref{tab:baselines} compares the version gradient against the two canonical byte-oriented similarity tools. ssdeep scores 0 on \emph{every} pair, including the true near-version pair --- the tool was sanity-checked on a one-character-edit pair (score 16), so the zero is a genuine result: chunking cannot survive recompilation, which changes block boundaries and chunk contents wholesale. TLSH grades the byte-similar pairs correctly (11 same-line, 66 six-year) but collapses on the cross-architecture same-version pair (209, i.e.\ \emph{above} its unrelated level of 203): architecture change destroys byte features. The behavior-grounded features grade every same-architecture, same-module pair within the high threshold (0--9 bits) while unrelated pairs stay at 24 bits. The 26100 x64 six-year pair is the exception at 32 bits, and it is not a feature failure: since Windows 10 1809 the 64-bit \texttt{kernel32.dll} was reduced to a forwarding shell that re-exports through ApiSet to \texttt{kernelbase.dll}, so the 26100 build resolves 48 distinct imported APIs against 650 in the 17763 build --- the module itself changed shape. Its x86 counterpart, which kept the implementation, sits at 2 bits. This is the expected division of labor --- byte-oriented schemes excel at near-identical files; behavior-grounded features are required once recompilation or architecture enters the picture --- and is why the two feature families are complementary rather than competing. ($^{\dagger}$distance from the co-occurrence-pairs variant. $^{\ddagger}$the 26100 x64 build is an ApiSet forwarding shell, not a recompilation of the same module; see the text.)
 
 \subsection{Robustness Across Versions: Why the Shape Matters}
 \begin{table}[t]
